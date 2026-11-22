@@ -7,8 +7,8 @@
 #SBATCH --mem=32G
 #SBATCH --gres=gpu:h200:1
 #SBATCH --qos=eng
-#SBATCH --output=logs/png-compare-%j.out
-#SBATCH --error=logs/png-compare-%j.err
+#SBATCH --output=logs/png-compare-eval-%j.out
+#SBATCH --error=logs/png-compare-eval-%j.err
 
 set -euo pipefail
 REPO=${REPO:-/home/ipa28/prediction-aware-exploration}

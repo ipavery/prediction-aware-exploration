@@ -75,6 +75,9 @@ if [[ -n ${RESUME:-} ]]; then
   OPTIONS+=("trainer.kwargs.resume_from_checkpoint=$RESUME")
 fi
 python -u bin/check_png_training_gpu.py
+
+printf 'Starting training. Training maps: %s/train_1\nTraining manifest: %s/train.json\n' "$PNG_DATA_ROOT" "$PREPARED"
+
 python -u bin/train_png_maps.py -cn png-maps \
   "run_title=$TAG" "seed=$SEED" \
   location=kth_train_3 \
