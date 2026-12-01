@@ -839,6 +839,21 @@ def get_hit_ponits(occupancy_grid, robot_pos, laser_range=50, num_laser=100, ray
     return new_occ_grid, hit_points
     
 
+def select_visibility_polygon(expanded_shape, robot_pos):
+    """Keep the visible polygon containing the robot without interactive input."""
+    if expanded_shape.is_empty or expanded_shape.area <= 0:
+        raise ValueError('LiDAR visibility boundary is empty or degenerate')
+    if isinstance(expanded_shape, MultiPolygon):
+        robot_point = Point(float(robot_pos[0]), float(robot_pos[1]))
+        containing = [polygon for polygon in expanded_shape.geoms if polygon.covers(robot_point)]
+        if not containing:
+            raise ValueError('No LiDAR visibility polygon contains the robot position')
+        expanded_shape = max(containing, key=lambda polygon: polygon.area)
+    if not isinstance(expanded_shape, Polygon):
+        raise ValueError('LiDAR visibility boundary must be a polygon')
+    return expanded_shape
+
+
 def get_vis_mask(occupancy_grid, robot_pos, laser_range=50, num_laser=100, raycast_mode='range_libc', occ_map_type='numpy', occ_map_obj=None, hit_prob_threshold=1.0, skip_raycast=False):
     """
         mode: 'simple', 'range_libc', 'probabilistic'
@@ -890,8 +905,7 @@ def get_vis_mask(occupancy_grid, robot_pos, laser_range=50, num_laser=100, rayca
     expanded_shape = polygon_shape.buffer(1)
 
     # If you need the boundary points of the expanded shape
-    if type(expanded_shape) == MultiPolygon:
-        import pdb; pdb.set_trace()
+    expanded_shape = select_visibility_polygon(expanded_shape, robot_pos)
     expanded_boundary_points = np.array(expanded_shape.exterior.coords).astype(int)
     
     if skip_raycast:

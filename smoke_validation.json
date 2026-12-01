@@ -1,0 +1,10 @@
+{
+  "expected_maps": 3,
+  "issues": [],
+  "plan_id": "0cb62f2060a21c40",
+  "totals": {
+    "maps": 3,
+    "runs": 3,
+    "train_1_pairs": 9
+  }
+}

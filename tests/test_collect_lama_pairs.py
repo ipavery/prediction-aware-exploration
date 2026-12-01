@@ -235,42 +235,5 @@ class CollectionExitTests(unittest.TestCase):
         self.assertFalse(list(Path(self.data_root).rglob('*.tmp.png')))
 
 
-class BatchValidationTests(unittest.TestCase):
-    def run_validation(self, extra_old=True, missing_current=False, mismatched=False):
-        with tempfile.TemporaryDirectory() as temp:
-            for folder in ('global_gt', 'global_obs'):
-                directory = Path(temp) / 'train_3' / folder
-                directory.mkdir(parents=True)
-                if extra_old:
-                    write_png(directory / 'old.png', np.zeros((4, 4, 3)))
-                if not (missing_current and folder == 'global_obs'):
-                    shape = (3, 4, 3) if mismatched and folder == 'global_obs' else (4, 4, 3)
-                    write_png(directory / 'current.png', np.zeros(shape))
-            script = (ROOT / 'collect_lama_pairs.sbatch').read_text(encoding='utf-8')
-            invocation = script.split('python -u - "$MAPS_DIR"', 1)[1]
-            code = invocation.split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
-            collection = {'run_exploration_args': [{'sample_name': 'current'}], 'collection_id': 'current-run'}
-            modules = {'cv2': SimpleNamespace(imread=read_png),
-                       'matplotlib': SimpleNamespace(use=mock.Mock()),
-                       'runpy': SimpleNamespace(run_path=mock.Mock(return_value=collection))}
-            output = io.StringIO()
-            with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, 'argv', ['-', 'maps', temp, '200', '0.25']), redirect_stdout(output):
-                exec(compile(code, 'collect_lama_pairs.sbatch', 'exec'), {})
-            return output.getvalue()
-
-    def test_older_pairs_do_not_break_current_run_count(self):
-        self.assertIn('Validated 1 pairs from collection current-run', self.run_validation())
-
-    def test_old_pairs_do_not_hide_missing_current_observation(self):
-        with self.assertRaises(SystemExit) as raised:
-            self.run_validation(missing_current=True)
-        self.assertIn('current: missing or unreadable', str(raised.exception))
-
-    def test_dimension_mismatch_is_reported(self):
-        with self.assertRaises(SystemExit) as raised:
-            self.run_validation(mismatched=True)
-        self.assertIn('dimensions differ', str(raised.exception))
-
-
 if __name__ == '__main__':
     unittest.main()

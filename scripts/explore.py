@@ -2,10 +2,6 @@ import numpy as np
 import os 
 import cv2
 import time
-from omegaconf import OmegaConf
-import hydra 
-import torch 
-from torchvision.transforms import ToTensor, Resize, Compose
 import pyastar2d    
 import json
 from skimage.measure import block_reduce
@@ -16,16 +12,13 @@ from collections import deque
 from queue import PriorityQueue
 from matplotlib.colors import LinearSegmentedColormap, ListedColormap
 
-from lama_pred_utils import load_lama_model, visualize_prediction, get_lama_transform, convert_obsimg_to_model_input, load_satellite_prior_for_map
-from calc_metrics_subdirectory import calculate_iou_kth
 import sys
 sys.path.append('../')
 from scripts import simple_mask_utils as smu 
 import scripts.sim_utils as sim_utils
-import upen_baseline
 import matplotlib
 # TkAgg needs a display; headless batch jobs only save figures, so use Agg there
-matplotlib.use('TkAgg' if os.environ.get('DISPLAY') else 'Agg')
+matplotlib.use(os.environ.get('MPLBACKEND') or ('TkAgg' if os.environ.get('DISPLAY') else 'Agg'))
 import matplotlib.pyplot as plt
 from datetime import datetime
 from contextlib import contextmanager
@@ -36,6 +29,8 @@ def dummy_context_manager():
 
 
 def get_options_dict_from_yml(config_name):
+    import hydra
+    from omegaconf import OmegaConf
     cwd = os.getcwd()
     hydra_config_dir_path = os.path.join(cwd, '../configs')
     print(hydra_config_dir_path)
@@ -58,6 +53,7 @@ def update_mission_status(start_time, cur_step, mission_complete, fail_reason, m
         json.dump(mission_status, f)
 
 def get_lama_pred_from_obs(cur_obs_img, lama_model, lama_map_transform, device, satellite_prior=None):
+    from lama_pred_utils import convert_obsimg_to_model_input, visualize_prediction
     cur_obs_img_3chan = np.stack([cur_obs_img, cur_obs_img, cur_obs_img], axis=2)
     input_lama_batch, lama_mask = convert_obsimg_to_model_input(cur_obs_img_3chan, lama_map_transform, device,
         satellite=satellite_prior, use_satellite=True)
@@ -238,10 +234,16 @@ def run_exploration_comparison_for_map(args):
     assert os.path.exists(map_occ_npy_path), "Occupancy map path does not exist: {}".format(map_occ_npy_path)
     map_valid_space_npy_path = os.path.join(map_folder_path, 'valid_space.npy')
     assert os.path.exists(map_valid_space_npy_path), "Valid space map path does not exist: {}".format(map_valid_space_npy_path)
-    occ_map, validspace_map = sim_utils.get_kth_occ_validspace_map(map_occ_npy_path, map_valid_space_npy_path)
+    if args.get('loaded_maps') is None:
+        occ_map, validspace_map = sim_utils.get_kth_occ_validspace_map(map_occ_npy_path, map_valid_space_npy_path)
+    else:
+        occ_map, validspace_map = args['loaded_maps']
     map_name = os.path.dirname(map_occ_npy_path)
-    satellite_prior = load_satellite_prior_for_map(
-        map_folder_path, occ_map.shape, satellite_dir=args.get('satellite_dir'))
+    satellite_prior = None
+    if any(determine_use_model(mode) for mode in modes_to_test) or args.get('satellite_dir'):
+        from lama_pred_utils import load_satellite_prior_for_map
+        satellite_prior = load_satellite_prior_for_map(
+            map_folder_path, occ_map.shape, satellite_dir=args.get('satellite_dir'))
     if satellite_prior is None and any(getattr(model, 'condition_on_satellite', False)
                                        for model in [lama_model] + list(models_list)):
         print('No satellite footprint for {}: using neutral 0.5 prior'.format(
@@ -265,17 +267,21 @@ def run_exploration_comparison_for_map(args):
     folder_name = os.path.basename(map_name)
     comp_exp_title = time.strftime("%Y%m%d_%H%M%S") + '_' + folder_name + '_' + str(start_pose[0]) + '_' + str(start_pose[1])
         
+    results = []
     for mode in modes_to_test:
-        run_exploration_for_map(occ_map, comp_exp_title, models_list, lama_model, lama_map_transform, pred_vis_configs, lidar_sim_configs, mode, start_pose, unknown_as_occ, \
+        results.append(run_exploration_for_map(occ_map, comp_exp_title, models_list, lama_model, lama_map_transform, pred_vis_configs, lidar_sim_configs, mode, start_pose, unknown_as_occ, \
             use_distance_transform_for_planning=use_distance_transform_for_planning, upen_config=upen_config,
                 max_steps=max_steps, target_known_fraction=target_known_fraction,
                 training_data_root=training_data_root, training_data_split=training_data_split, sample_name=sample_name,
-                save_experiment_artifacts=save_experiment_artifacts, satellite_prior=satellite_prior)
+                save_experiment_artifacts=save_experiment_artifacts, satellite_prior=satellite_prior,
+                snapshot_interval=args.get('snapshot_interval'), sample_metadata=args.get('sample_metadata')))
+    return results[0] if len(results) == 1 else results
 
 def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model, lama_map_transform, pred_vis_configs, lidar_sim_configs, mode, \
     start_pose, unknown_as_occ, use_distance_transform_for_planning, upen_config=None, max_steps=None,
             target_known_fraction=None, training_data_root=None, training_data_split='train_3', sample_name=None,
-            save_experiment_artifacts=True, satellite_prior=None):
+            save_experiment_artifacts=True, satellite_prior=None, snapshot_interval=None,
+            sample_metadata=None):
     t = 0
     steps_completed = 0
     mapper = None
@@ -284,14 +290,33 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
     fig = None
     pd_size = 500 #padding_size; padded pixels for raycast at the boundary of map
     collect_training_pair = training_data_root is not None and mode == 'nearest'
+    snapshot_writer = None
+    run_error = None
+    mission_failed = False
+    termination_reason = 'max_steps'
+    start_exp_time = time.time()
+    if snapshot_interval is not None:
+        if snapshot_interval < 1:
+            raise ValueError('snapshot_interval must be positive')
+        if collect_training_pair:
+            from scripts.lama_pair_collection import SnapshotWriter
+            snapshot_writer = SnapshotWriter(training_data_root, training_data_split, sample_name,
+                                             padding=pd_size, metadata=sample_metadata)
     try:
         print("exp_title:", exp_title)
         start_exp_time = time.time()
         pixel_per_meter = lidar_sim_configs['pixel_per_meter']
         use_model = determine_use_model(mode) #determine if the mode requires lama model
+        if use_model:
+            import torch
+            from lama_pred_utils import visualize_prediction
+        if mode == 'upen':
+            import upen_baseline
 
         # Planner setup (Mapper, Planner)
-        mapper = sim_utils.Mapper(occ_map, lidar_sim_configs, use_distance_transform_for_planning=use_distance_transform_for_planning)
+        mapper = sim_utils.Mapper(occ_map, lidar_sim_configs,
+                                  use_distance_transform_for_planning=use_distance_transform_for_planning,
+                                  lightweight=collect_training_pair and not save_experiment_artifacts)
         if mode != 'upen':
             frontier_planner = sim_utils.FrontierPlanner(score_mode=mode)
 
@@ -352,7 +377,10 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
         initial_observation_ready = True
         if collect_training_pair:
             # Keep a usable pair on disk before frontier detection or planning.
-            save_lama_training_pair(mapper, training_data_root, sample_name,
+            if snapshot_writer is not None:
+                snapshot_writer.save(mapper, steps_completed, phase='initial')
+            else:
+                save_lama_training_pair(mapper, training_data_root, sample_name,
                                     steps_completed, padding=pd_size, phase='initial',
                                     training_data_split=training_data_split)
         ind_to_move_per_step = 3
@@ -371,6 +399,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
         # Create a timestamp string with date and time, e.g. "20250319_155031"
         log_iou = collect_opts.log_iou and save_experiment_artifacts
         if log_iou:
+            from calc_metrics_subdirectory import calculate_iou_kth
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_subdirectory_name = f"{timestamp}_test"
 
@@ -421,6 +450,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                 if mode != 'upen':
                     if len(frontier_region_centers_unscored) == 0:
                         mission_failed = True
+                        termination_reason = 'no_frontiers'
                         update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason="frontier_region_no_large_region", mission_status_save_path=mission_status_save_path)
                         break
                 
@@ -537,6 +567,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                             frontier_region_centers_unscored, filtered_map, num_large_regions = frontier_planner.get_frontier_centers_given_obs_map(mapper.obs_map)
                             if len(frontier_region_centers_unscored) == 0:
                                 mission_failed = True
+                                termination_reason = 'no_frontiers'
                                 update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason="frontier_region_no_large_region", mission_status_save_path=mission_status_save_path)
                                 break
                             
@@ -571,6 +602,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                                 frontier_selected, locked_frontier_center, frontier_region_centers, frontier_cost_list = reselect_frontier_from_frontier_region_centers(frontier_region_centers, frontier_cost_list, locked_frontier_center, t, start_exp_time, mission_status_save_path)
                                 if not frontier_selected:
                                     mission_failed = True
+                                    termination_reason = 'no_valid_frontiers'
                                     update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason="frontier_region_centers", mission_status_save_path=mission_status_save_path)
                                     break
                             if mission_failed:
@@ -609,6 +641,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                 if chosen_local_planner == 'astar':
                     if locked_frontier_center is None:
                         mission_failed = True
+                        termination_reason = 'no_valid_frontiers'
                         update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason="frontier_region_centers", mission_status_save_path=mission_status_save_path)
                         break
                     path = pyastar2d.astar_path(occ_grid_pyastar, cur_pose, locked_frontier_center, allow_diagonal=False)
@@ -616,6 +649,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                         frontier_selected, locked_frontier_center, frontier_region_centers, frontier_cost_list = reselect_frontier_from_frontier_region_centers(frontier_region_centers, frontier_cost_list, locked_frontier_center, t, start_exp_time, mission_status_save_path)
                         if not frontier_selected:
                             mission_failed = True
+                            termination_reason = 'no_reachable_frontiers'
                             update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason="frontier_region_centers", mission_status_save_path=mission_status_save_path)
                             break
                         if not is_locked_frontier_center_valid(locked_frontier_center, occ_grid_pyastar, cur_pose, collect_opts, pixel_per_meter):
@@ -662,6 +696,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                     
 
                     if iou_95_flag and t > (time_step // 3):
+                        termination_reason = 'target_iou'
                         update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=True,
                                             fail_reason="", mission_status_save_path=mission_status_save_path)
                         print("\033[94mMission complete for {}!\033[0m".format(exp_title))
@@ -886,12 +921,15 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                 if mapper.gt_map[cur_pose[0], cur_pose[1]] == 1:
                     print("Hit wall!")
                     mission_failed = True
+                    termination_reason = 'hit_wall'
                     update_mission_status(start_time=start_exp_time, cur_step=t, mission_complete=False, fail_reason="hit_wall", mission_status_save_path=mission_status_save_path)
                     break
                 pose_list = np.concatenate([pose_list, np.atleast_2d(cur_pose)], axis=0)
                 # # Observation: Get instant observation and accumulate
                 mapper.observe_and_accumulate_given_pose(cur_pose)
                 steps_completed += 1
+                if snapshot_writer is not None and steps_completed % snapshot_interval == 0:
+                    snapshot_writer.save(mapper, steps_completed, phase='interval')
                 # print("5. Accumulating obs took {} seconds".format(np.round(time.time() - start_time, 2)))
 
                 # Save current mission status 
@@ -903,6 +941,7 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                     interior_obs_map = mapper.obs_map[pd_size:-pd_size, pd_size:-pd_size]
                     known_fraction = np.mean(interior_obs_map != 0.5)
                     if known_fraction >= target_known_fraction:
+                        termination_reason = 'target_known_fraction'
                         print(f"Reached {known_fraction:.1%} known interior cells after {t} steps")
                         break
 
@@ -916,6 +955,8 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
                 print("\033[94mMission complete for {}!\033[0m".format(exp_title))
 
     except Exception as e:
+        run_error = '{}: {}'.format(type(e).__name__, e)
+        termination_reason = 'exception'
         print("\033[93mMission failed with exception for {}!\033[0m".format(exp_title))
         print(e)
         # print the exception and line number 
@@ -925,7 +966,10 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
         try:
             if collect_training_pair and initial_observation_ready:
                 # Also runs on empty frontiers, no path, and later exceptions.
-                save_lama_training_pair(mapper, training_data_root, sample_name,
+                if snapshot_writer is not None:
+                    snapshot_writer.save(mapper, steps_completed, phase='final')
+                else:
+                    save_lama_training_pair(mapper, training_data_root, sample_name,
                                         steps_completed, padding=pd_size, phase='final',
                                         training_data_split=training_data_split)
             elif collect_training_pair:
@@ -934,6 +978,11 @@ def run_exploration_for_map(occ_map, exp_title, models_list,lama_alltrain_model,
         finally:
             if fig is not None:
                 plt.close(fig)
+    return {'status': 'error' if run_error else ('stopped' if mission_failed else 'complete'),
+            'error': run_error, 'termination_reason': termination_reason,
+            'steps_completed': steps_completed,
+            'snapshots': list(snapshot_writer.records.values()) if snapshot_writer is not None else [],
+            'duration_seconds': time.time() - start_exp_time}
     
 def determine_use_model(mode):
     possible_mode_list = 'nearest', 'nbv-2d', 'onlyvar', 'visunk', 'visvar', 'mapex', 'upen', 'hectoraug', 'pipe', 'pw-nbv-2d'
@@ -965,6 +1014,8 @@ if __name__ == '__main__':
     parser.add_argument('--target_known_fraction', type=float, help='Stop after this fraction of the map interior is observed')
     parser.add_argument('--training_data_root', help='Optional root directory for LaMa training pairs')
     parser.add_argument('--training_data_split', default='train_3', help='LaMa dataset split directory under training_data_root')
+    parser.add_argument('--snapshot_interval', type=int, default=100,
+                        help='Save initial, every N completed moves, and final training pairs (default: 100)')
     parser.add_argument('--no_experiment_artifacts', action='store_true', help='Skip experiment images, trajectories, and status files')
     args = parser.parse_args()
     
@@ -987,6 +1038,8 @@ if __name__ == '__main__':
         collect_opts.num_data_per_world = args.num_data_per_world
     if args.max_steps is not None and args.max_steps < 1:
         parser.error('--max_steps must be at least 1')
+    if args.snapshot_interval < 1:
+        parser.error('--snapshot_interval must be at least 1')
     if args.target_known_fraction is not None and not 0 < args.target_known_fraction <= 1:
         parser.error('--target_known_fraction must be greater than 0 and at most 1')
 
@@ -1023,6 +1076,7 @@ if __name__ == '__main__':
         determine_use_model(mode) for mode in collect_opts.modes_to_test
     )
     if needs_lama:
+        from lama_pred_utils import load_lama_model, get_lama_transform
         device = collect_opts.lama_device
 
         # Load the ensemble used by model-based planners.
@@ -1063,6 +1117,7 @@ if __name__ == '__main__':
             'target_known_fraction': args.target_known_fraction,
             'training_data_root': args.training_data_root,
             'training_data_split': args.training_data_split,
+            'snapshot_interval': args.snapshot_interval,
             'save_experiment_artifacts': not args.no_experiment_artifacts,
             'sample_name': f'{collection_id}_sample_{sample_index:06d}'
         }

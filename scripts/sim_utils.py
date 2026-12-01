@@ -158,6 +158,10 @@ class FrontierPlanner():
 
         # euclidean distance to current pose 
         cost_dist = np.linalg.norm(frontier_region_centers - cur_pose, axis=1)
+        # Nearest scoring needs distances only. Avoid two unused whole-map
+        # raycasters on every scoring pass during CPU collection.
+        if self.score_mode == 'nearest':
+            return frontier_region_centers, cost_dist, None, None, None, None
         total_frontier_cost_list = np.zeros_like(cost_dist)
         
         # add euclidean distance if nearest distance
@@ -453,8 +457,9 @@ class FrontierPlanner():
 
 
 class Mapper():
-    def __init__(self, gt_map, lidar_sim_configs, use_distance_transform_for_planning=False, dt_floor_val=10):
+    def __init__(self, gt_map, lidar_sim_configs, use_distance_transform_for_planning=False, dt_floor_val=10, lightweight=False):
         self.gt_map = gt_map
+        self.lightweight = lightweight
         self.accum_hit_points = np.zeros((0,2)).astype(int) # Keep track of the hit points that the agent has seen, this is what makes the map
         self.obs_map = np.ones_like(gt_map) * 0.5 # Keep track of the map that the agent has seen
         self.lidar_sim_configs = lidar_sim_configs
@@ -462,13 +467,14 @@ class Mapper():
         self.use_distance_transform_for_planning = use_distance_transform_for_planning
         self.dt_floor_val = dt_floor_val
 
-        self.prev_obs_map = np.ones_like(gt_map)
-        self.prev_pred_map = np.ones_like(gt_map) 
-        self.curr_pred_map = np.ones((gt_map.shape[0],gt_map.shape[1],3))#((1000,1000,3))*255#np.ones_like(gt_map)
-        self.combined_pred_map = np.ones_like(gt_map)
-        self.combined_obs1_pred2_map = np.ones_like(gt_map) 
-
-        self.combined_obs_map = np.ones_like(gt_map)
+        # Pure collection never reads prediction buffers. Keep the original
+        # allocations for model-based callers and omit them for nearest runs.
+        self.prev_obs_map = None if lightweight else np.ones_like(gt_map)
+        self.prev_pred_map = None if lightweight else np.ones_like(gt_map)
+        self.curr_pred_map = None if lightweight else np.ones((*gt_map.shape, 3))
+        self.combined_pred_map = None if lightweight else np.ones_like(gt_map)
+        self.combined_obs1_pred2_map = None if lightweight else np.ones_like(gt_map)
+        self.combined_obs_map = None if lightweight else np.ones_like(gt_map)
         
         self.gt_map_pyomap = makePyOMap(self.gt_map) 
 
@@ -496,7 +502,8 @@ class Mapper():
         actual_hit_points = obs_dict['actual_hit_points']
 
         # Add hit poitns to accum_hit_points
-        self.accum_hit_points = np.concatenate([self.accum_hit_points, actual_hit_points], axis=0)
+        if not self.lightweight:
+            self.accum_hit_points = np.concatenate([self.accum_hit_points, actual_hit_points], axis=0)
 
         # Update obs_map
         # keep track of original index that is occupied in the previous obs_map
@@ -510,14 +517,16 @@ class Mapper():
         Observe and accumulate given current pose.
         """
         # Number of previously observed cells
-        num_prev_obs_cells = np.sum(self.obs_map == 0) + np.sum(self.obs_map == 1)
+        if not self.lightweight:
+            num_prev_obs_cells = np.sum(self.obs_map == 0) + np.sum(self.obs_map == 1)
 
         # Get observation
         obs_dict = self.get_instant_obs_at_pose(pose)
         # Accumulate observation
         self.accumulate_obs_given_dict(obs_dict)
         # Number of newly observed cells
-        num_new_obs_cells = np.sum(self.obs_map == 0) + np.sum(self.obs_map == 1) - num_prev_obs_cells
+        if not self.lightweight:
+            num_new_obs_cells = np.sum(self.obs_map == 0) + np.sum(self.obs_map == 1) - num_prev_obs_cells
 
     def inflate_map(self, map, unknown_as_occ=False):
         # Get inflated obs map for local planner
@@ -558,7 +567,7 @@ class Mapper():
         return occ_grid_pyastar
     
     def get_inflated_planning_maps(self, unknown_as_occ=False):
-        return self.inflate_map(self.obs_map, unknown_as_occ=False)
+        return self.inflate_map(self.obs_map, unknown_as_occ=unknown_as_occ)
 
 
-    
+
